@@ -17,6 +17,7 @@ Verified 2026-08-21/22 against SKUs 0x29010001, 0x29010002, 0x29010013
 import logging
 import random
 import socket
+import threading
 import time
 
 import voluptuous as vol
@@ -77,6 +78,7 @@ class OppleProtocolDevice:
 
     def __init__(self, host, min_kelvin=DEFAULT_MIN_KELVIN, max_kelvin=DEFAULT_MAX_KELVIN):
         self.host = host
+        self._lock = threading.RLock()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", 0))
         self.sock.settimeout(2)
@@ -136,60 +138,70 @@ class OppleProtocolDevice:
             return data
 
     def init(self):
-        self.sock.sendto(self._build(MSG_SEARCH), (self.host, UDP_PORT))
-        data = self._recv()
-        if not data or len(data) < HEADER_LEN + 0x33:
-            return False
-        body = data[HEADER_LEN:]
-        self.dev_id = int.from_bytes(body[0x13:0x17], "big")
-        self.dev_port = int.from_bytes(body[0x23:0x25], "big") or UDP_PORT
-        self.mac_raw = body[0x09:0x0F]
-        self.name = body[0x25:0x33].split(b"\x00")[0].decode("gbk", "replace").rstrip("@")
-        self.initialized = bool(self.mac_raw)
-        return self.initialized
+        with self._lock:
+            self.sock.sendto(self._build(MSG_SEARCH), (self.host, UDP_PORT))
+            data = self._recv()
+            if not data or len(data) < HEADER_LEN + 0x33:
+                return False
+            body = data[HEADER_LEN:]
+            self.dev_id = int.from_bytes(body[0x13:0x17], "big")
+            self.dev_port = int.from_bytes(body[0x23:0x25], "big") or UDP_PORT
+            self.mac_raw = body[0x09:0x0F]
+            self.name = body[0x25:0x33].split(b"\x00")[0].decode("gbk", "replace").rstrip("@")
+            self.initialized = bool(self.mac_raw)
+            return self.initialized
 
     def _decrypt(self, body):
         pwd = bytes(self.mac_raw[i % len(self.mac_raw)] for i in range(20))
         return bytes(v ^ pwd[i % 20] for i, v in enumerate(body))
 
     def refresh(self):
-        if not self.initialized and not self.init():
-            self.online = False
-            return
-        self.sock.sendto(self._build(MSG_QUERY), (self.host, self.dev_port))
-        data = self._recv()
-        if not data or len(data) < HEADER_LEN + 9:
-            self.online = False
-            return
-        body = data[HEADER_LEN:]
-        if not self.replies_encrypted and body[0x1] not in (0, 1):
-            # firmware answered encrypted although we have not set anything yet
-            body = self._decrypt(body)
-            self.replies_encrypted = True
-        elif self.replies_encrypted:
-            body = self._decrypt(body)
-        self.power = bool(body[0x1])
-        self.brightness = body[0x2]
-        self.ct_kelvin = int.from_bytes(body[0x7:0x9], "big")
-        if self.ct_kelvin:
-            self.ct_kelvin = max(self._min_kelvin, min(self._max_kelvin, self.ct_kelvin))
-        self.online = True
+        with self._lock:
+            if not self.initialized and not self.init():
+                self.online = False
+                return
+            self.sock.sendto(self._build(MSG_QUERY), (self.host, self.dev_port))
+            data = self._recv()
+            if not data or len(data) < HEADER_LEN + 9:
+                self.online = False
+                return
+            raw_body = data[HEADER_LEN:]
+            dec_body = self._decrypt(raw_body)
+            # Detect plaintext vs MAC-XOR encrypted dynamically so a power-cycled
+            # bulb that reverts to plaintext QUERY replies recovers cleanly.
+            raw_valid = raw_body[0x1] in (0, 1)
+            dec_valid = dec_body[0x1] in (0, 1)
+            if raw_valid and not dec_valid:
+                body = raw_body
+                self.replies_encrypted = False
+            elif dec_valid and not raw_valid:
+                body = dec_body
+                self.replies_encrypted = True
+            else:
+                body = dec_body if self.replies_encrypted else raw_body
+            self.power = bool(body[0x1])
+            self.brightness = body[0x2]
+            self.ct_kelvin = int.from_bytes(body[0x7:0x9], "big")
+            if self.ct_kelvin:
+                self.ct_kelvin = max(self._min_kelvin, min(self._max_kelvin, self.ct_kelvin))
+            self.online = True
 
     def _send_set(self, msg_type, body, attempts=3):
-        if not self.initialized and not self.init():
+        with self._lock:
+            if not self.initialized and not self.init():
+                return False
+            payload = self._build(msg_type, body)
+            # any set command switches the firmware into encrypted replies
+            self.replies_encrypted = True
+            for _ in range(attempts):
+                self.sock.sendto(payload, (self.host, self.dev_port))
+                self._recv()  # ack
+                time.sleep(0.3)
+                self.refresh()
+                yield_ok = self._matches(msg_type, body)
+                if yield_ok:
+                    return True
             return False
-        payload = self._build(msg_type, body)
-        # any set command switches the firmware into encrypted replies
-        self.replies_encrypted = True
-        for _ in range(attempts):
-            self.sock.sendto(payload, (self.host, self.dev_port))
-            self._recv()  # ack
-            time.sleep(0.3)
-            self.refresh()
-            yield_ok = self._matches(msg_type, body)
-            if yield_ok:
-                return True
-        return False
 
     def _matches(self, msg_type, body):
         if not self.online:
@@ -240,12 +252,12 @@ class OppleLightEntity(LightEntity):
         self._ct_enabled = ct_enabled
         if ct_enabled:
             self._attr_color_mode = ColorMode.COLOR_TEMP
-            self._attr_supported_color_modes = [ColorMode.COLOR_TEMP]
+            self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
             self._attr_min_color_temp_kelvin = min_kelvin
             self._attr_max_color_temp_kelvin = max_kelvin
         else:
             self._attr_color_mode = ColorMode.BRIGHTNESS
-            self._attr_supported_color_modes = [ColorMode.BRIGHTNESS]
+            self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
 
     @property
     def available(self):
