@@ -121,6 +121,13 @@ class OppleProtocolDevice:
                 data[HEADER_LEN + i] = value ^ pwd[i % 20]
         return bytes(data)
 
+    def close(self):
+        with self._lock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
     def _recv(self):
         """Wait for one datagram from our light (serial check intentionally absent)."""
         deadline = time.monotonic() + 2
@@ -128,10 +135,10 @@ class OppleProtocolDevice:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            self.sock.settimeout(remaining)
             try:
+                self.sock.settimeout(remaining)
                 data, addr = self.sock.recvfrom(2048)
-            except socket.timeout:
+            except (socket.timeout, OSError):
                 return None
             if addr[0] != self.host or len(data) < HEADER_LEN:
                 continue
@@ -139,7 +146,10 @@ class OppleProtocolDevice:
 
     def init(self):
         with self._lock:
-            self.sock.sendto(self._build(MSG_SEARCH), (self.host, UDP_PORT))
+            try:
+                self.sock.sendto(self._build(MSG_SEARCH), (self.host, UDP_PORT))
+            except OSError:
+                return False
             data = self._recv()
             if not data or len(data) < HEADER_LEN + 0x33:
                 return False
@@ -160,7 +170,11 @@ class OppleProtocolDevice:
             if not self.initialized and not self.init():
                 self.online = False
                 return
-            self.sock.sendto(self._build(MSG_QUERY), (self.host, self.dev_port))
+            try:
+                self.sock.sendto(self._build(MSG_QUERY), (self.host, self.dev_port))
+            except OSError:
+                self.online = False
+                return
             data = self._recv()
             if not data or len(data) < HEADER_LEN + 9:
                 self.online = False
@@ -194,7 +208,11 @@ class OppleProtocolDevice:
             # any set command switches the firmware into encrypted replies
             self.replies_encrypted = True
             for _ in range(attempts):
-                self.sock.sendto(payload, (self.host, self.dev_port))
+                try:
+                    self.sock.sendto(payload, (self.host, self.dev_port))
+                except OSError:
+                    self.online = False
+                    return False
                 self._recv()  # ack
                 time.sleep(0.3)
                 self.refresh()
@@ -277,20 +295,27 @@ class OppleLightEntity(LightEntity):
             return None
         return self._device.ct_kelvin
 
+    async def async_will_remove_from_hass(self):
+        await self.hass.async_add_executor_job(self._device.close)
+
     async def async_update(self):
         await self.hass.async_add_executor_job(self._device.refresh)
 
     async def async_turn_on(self, **kwargs):
         def apply():
+            changed = False
             if not self._device.power:
                 self._device.set_power(True)
+                changed = True
             if ATTR_BRIGHTNESS in kwargs:
                 self._device.set_brightness(kwargs[ATTR_BRIGHTNESS])
+                changed = True
             if ATTR_COLOR_TEMP_KELVIN in kwargs and self._ct_enabled:
                 self._device.set_color_temp(kwargs[ATTR_COLOR_TEMP_KELVIN])
+                changed = True
+            if not changed:
+                self._device.refresh()
         await self.hass.async_add_executor_job(apply)
-        await self.async_update()
 
     async def async_turn_off(self, **kwargs):
         await self.hass.async_add_executor_job(self._device.set_power, False)
-        await self.async_update()
